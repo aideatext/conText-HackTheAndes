@@ -60,6 +60,18 @@ Ninguna `AZURE_*` y ninguna `ANTHROPIC_ENTRA_AUDIENCE`.
 
 Sin estas variables conText sigue funcionando, en memoria.
 
+**Persistencia en PostgreSQL (2026-12-12)**: reemplaza a la de AWS, que quedó inaccesible con
+la suspensión de la cuenta. Ver §6.
+
+| Nombre | Valor |
+|---|---|
+| `DATABASE_URL` | Cadena de conexión *pooled* del proyecto `context-aideatext` en Neon (`postgresql://…?sslmode=require`). Es secreta: sólo en Render |
+
+Con `DATABASE_URL` definida, Postgres manda: `DYNAMODB_TABLE` y `AZURE_TABLES_ENDPOINT` se ignoran
+aunque sigan puestas. Mientras AWS no vuelva, **quitar `S3_BUCKET`** (y las `AWS_*`): con el bucket
+inaccesible, subir una foto fallaría; sin él, el material vive en memoria, que para un archivo que
+dura una hora es suficiente.
+
 > **La clave sólo vive en Render.** Ni en el repo, ni en la imagen, ni en un chat. El workspace
 > `context-demo` lleva **límite de gasto**: es una demo abierta y los créditos se acaban. Si la
 > clave se filtra, se revoca en la Console y se pega una nueva en Render.
@@ -164,3 +176,32 @@ quiere el cliente de Foundry sobre el código actual, basta con traer ese archiv
 | Material | `AZURE_STORAGE_BLOB_ENDPOINT` |
 | Voz peruana | `AZURE_SPEECH_ENDPOINT` |
 | Hosting | Container Apps, README §8 |
+
+## 6. PostgreSQL en vez de AWS (2026-12-12)
+
+La cuenta AWS quedó suspendida y con ella la tabla `context-sessions` y el bucket de materiales:
+conText pasó a guardar las sesiones y el conteo de uso sólo en memoria, que se pierde en cada
+reinicio y Render reinicia el plan Free cada vez que se duerme.
+
+El almacén nuevo es **PostgreSQL** ([`server/pg.ts`](../server/pg.ts)), en un proyecto de Neon con
+plan gratuito. Es software abierto: la misma `DATABASE_URL` sirve contra Supabase o contra un
+Postgres propio, sin tocar código.
+
+| Tabla | Qué guarda | Caduca |
+|---|---|---|
+| `context_sesiones` | La sesión completa (`payload`), turnos y nodos | `expira_en`: una hora sin actividad; el barrido de cada 5 min la borra con su archivo |
+| `context_uso` | Los eventos de conteo de `uso.ts`, sin sessionId ni contenido | Nunca |
+
+Las tablas se crean solas al arrancar. Si Postgres no responde (Neon dormido, red caída), conText
+sigue funcionando en memoria y reintenta en la siguiente consulta: medir no rompe lo medido.
+
+**Lo que no se recupera:** los eventos de uso que había en DynamoDB hasta la suspensión. Cuando AWS
+vuelva, se pueden copiar a `context_uso` con un `Scan` de las filas `uso#…`.
+
+**Verificación tras el despliegue:**
+
+- [ ] Log de Render: `[pg] tablas context_sesiones y context_uso listas`
+- [ ] `GET /api/stats` → `"persistencia": "postgres"`
+- [ ] Abrir conText, conversar un turno, **reiniciar el servicio** en Render, recargar: la
+      conversación sigue ahí
+

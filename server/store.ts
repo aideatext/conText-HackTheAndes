@@ -1,5 +1,7 @@
 /**
  * Persistencia por sesion. En memoria siempre (cache) y ademas en:
+ *   - PostgreSQL, cuando DATABASE_URL esta definido (Neon u otro Postgres; ver
+ *     pg.ts). Si esta, manda sobre los otros dos.
  *   - DynamoDB, cuando DYNAMODB_TABLE esta definido (AWS; credenciales por las
  *     variables AWS_* estandar). Es lo que usa conText en Render: un reinicio o
  *     un despliegue ya NO borra las sesiones abiertas.
@@ -19,6 +21,7 @@ import {
 import type { ChatMessage, Graph, SessionSnapshot } from '../shared/types.js';
 import { computeMetrics } from './graph.js';
 import { deleteMaterial } from './blob.js';
+import { pgListo, pool } from './pg.js';
 
 export interface Session {
   sessionId: string;
@@ -49,12 +52,15 @@ let tableReady: Promise<void> | null = null;
 // ── DynamoDB (AWS) ───────────────────────────────────────────────────────
 // Clave: sessionId. `expiraEn` (epoch en segundos) es el TTL nativo: DynamoDB
 // borra solo la fila a la hora sin actividad, aunque la app este dormida.
-const tablaDynamo = process.env.DYNAMODB_TABLE?.trim() || null;
+// Con Postgres activo, DynamoDB y Azure no se abren aunque queden sus variables.
+const tablaDynamo = pool ? null : process.env.DYNAMODB_TABLE?.trim() || null;
 const dynamo = tablaDynamo ? DynamoDBDocumentClient.from(new DynamoDBClient({})) : null;
 if (tablaDynamo) console.log(`[store] DynamoDB activo (${tablaDynamo})`);
 
-const endpoint = process.env.AZURE_TABLES_ENDPOINT?.trim();
-if (tablaDynamo) {
+const endpoint = pool ? undefined : process.env.AZURE_TABLES_ENDPOINT?.trim();
+if (pool) {
+  // Postgres manda (pg.ts).
+} else if (tablaDynamo) {
   // DynamoDB manda; Azure no se abre aunque quede la variable.
 } else if (endpoint) {
   table = new TableClient(endpoint, 'sessions', new DefaultAzureCredential());
@@ -97,6 +103,24 @@ export async function getSession(sessionId: string): Promise<Session | null> {
   const cached = memory.get(sessionId);
   if (cached) return cached;
 
+  if (pool) {
+    if (!(await pgListo())) return null;
+    try {
+      // Lo vencido no se devuelve aunque el barrido aun no lo haya borrado.
+      const r = await pool.query<{ payload: string }>(
+        'SELECT payload FROM context_sesiones WHERE session_id = $1 AND expira_en > now()',
+        [sessionId],
+      );
+      if (!r.rows[0]) return null;
+      const session = JSON.parse(r.rows[0].payload) as Session;
+      memory.set(sessionId, session);
+      return session;
+    } catch (err: any) {
+      console.warn('[store] Postgres: no se pudo leer la sesion:', err?.message);
+      return null;
+    }
+  }
+
   if (dynamo && tablaDynamo) {
     try {
       const r = await dynamo.send(new GetCommand({ TableName: tablaDynamo, Key: { sessionId } }));
@@ -130,6 +154,30 @@ export async function persist(session: Session): Promise<void> {
     session.messages = session.messages.slice(-MAX_MESSAGES);
   }
   memory.set(session.sessionId, session);
+
+  if (pool) {
+    if (!(await pgListo())) return;
+    try {
+      await pool.query(
+        `INSERT INTO context_sesiones (session_id, payload, turns, nodes, updated_at, expira_en)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (session_id) DO UPDATE SET
+           payload = EXCLUDED.payload, turns = EXCLUDED.turns, nodes = EXCLUDED.nodes,
+           updated_at = EXCLUDED.updated_at, expira_en = EXCLUDED.expira_en`,
+        [
+          session.sessionId,
+          JSON.stringify(session),
+          session.turns,
+          session.graph.nodes.length,
+          session.updatedAt,
+          new Date(Date.now() + VIDA_MS).toISOString(),
+        ],
+      );
+    } catch (err: any) {
+      console.warn('[store] Postgres: fallo al persistir la sesion:', err?.message);
+    }
+    return;
+  }
 
   if (dynamo && tablaDynamo) {
     try {
@@ -194,6 +242,16 @@ export async function deleteSession(sessionId: string): Promise<void> {
   if (session?.materialBlob) await deleteMaterial(session.materialBlob);
   memory.delete(sessionId);
 
+  if (pool) {
+    if (!(await pgListo())) return;
+    try {
+      await pool.query('DELETE FROM context_sesiones WHERE session_id = $1', [sessionId]);
+    } catch (err: any) {
+      console.warn('[store] Postgres: no se pudo borrar la sesion:', err?.message);
+    }
+    return;
+  }
+
   if (dynamo && tablaDynamo) {
     try {
       await dynamo.send(new DeleteCommand({ TableName: tablaDynamo, Key: { sessionId } }));
@@ -230,6 +288,22 @@ export async function sweepExpired(): Promise<number> {
     }
   }
 
+  if (pool && (await pgListo())) {
+    try {
+      // Una por una y por deleteSession: cada sesion puede tener un archivo
+      // que borrar, y esa es la promesa de la pantalla.
+      const r = await pool.query<{ session_id: string }>(
+        'SELECT session_id FROM context_sesiones WHERE expira_en <= now()',
+      );
+      for (const { session_id } of r.rows) {
+        await deleteSession(session_id);
+        borradas++;
+      }
+    } catch (err: any) {
+      console.warn('[store] Postgres: fallo la limpieza de sesiones viejas:', err?.message);
+    }
+  }
+
   if (table) {
     try {
       await tableReady;
@@ -260,7 +334,27 @@ export async function stats() {
   let sesionesConTurnos = 0;
 
   const counted = new Set<string>();
+  // Con Postgres o DynamoDB la tabla es la fuente de verdad y la memoria, cache.
+  let tablaManda = false;
+  if (pool && (await pgListo())) {
+    try {
+      const r = await pool.query<{ session_id: string; turns: number; nodes: number }>(
+        'SELECT session_id, turns, nodes FROM context_sesiones WHERE expira_en > now()',
+      );
+      for (const e of r.rows) {
+        counted.add(e.session_id);
+        sesiones++;
+        turnos += e.turns;
+        nodos += e.nodes;
+        if (e.turns > 0) sesionesConTurnos++;
+      }
+      tablaManda = true;
+    } catch (err: any) {
+      console.warn('[store] Postgres: fallo al leer estadisticas:', err?.message);
+    }
+  }
   if (dynamo && tablaDynamo) {
+    tablaManda = true;
     try {
       let inicio: Record<string, unknown> | undefined;
       do {
@@ -312,8 +406,7 @@ export async function stats() {
   }
 
   for (const s of memory.values()) {
-    // Con DynamoDB la tabla es la fuente de verdad; la memoria es solo cache.
-    if (tablaDynamo || counted.has(s.sessionId)) continue;
+    if (tablaManda || counted.has(s.sessionId)) continue;
     sesiones++;
     turnos += s.turns;
     nodos += s.graph.nodes.length;
@@ -325,6 +418,6 @@ export async function stats() {
     sesionesConTurnos,
     turnos,
     nodos,
-    persistencia: tablaDynamo ? 'dynamodb' : table ? 'azure-table-storage' : 'memoria',
+    persistencia: pool ? 'postgres' : tablaDynamo ? 'dynamodb' : table ? 'azure-table-storage' : 'memoria',
   };
 }

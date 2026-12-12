@@ -25,13 +25,17 @@ import { randomUUID } from 'node:crypto';
 import type { RequestHandler } from 'express';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { pgListo, pool } from './pg.js';
 
 /**
+ * Con PostgreSQL (DATABASE_URL) los eventos van a la tabla `context_uso`, que
+ * el barrido de sesiones no toca. Si esta definido, manda sobre los otros dos.
+ *
  * En AWS los eventos van a la MISMA tabla que las sesiones (DYNAMODB_TABLE),
  * con clave `uso#<fecha>#<id>` y SIN `expiraEn`: el TTL no los toca, asi que
  * el conteo no caduca. Una sola tabla = un solo permiso para el usuario de Render.
  */
-const tablaDynamo = process.env.DYNAMODB_TABLE?.trim() || null;
+const tablaDynamo = pool ? null : process.env.DYNAMODB_TABLE?.trim() || null;
 const dynamo = tablaDynamo ? DynamoDBDocumentClient.from(new DynamoDBClient({})) : null;
 const PREFIJO_USO = 'uso#';
 
@@ -71,8 +75,10 @@ const memoria: Evento[] = [];
 let table: TableClient | null = null;
 let tableReady: Promise<void> | null = null;
 
-const endpoint = process.env.AZURE_TABLES_ENDPOINT?.trim();
-if (tablaDynamo) {
+const endpoint = pool ? undefined : process.env.AZURE_TABLES_ENDPOINT?.trim();
+if (pool) {
+  console.log('[uso] medicion perpetua en PostgreSQL');
+} else if (tablaDynamo) {
   console.log('[uso] medicion perpetua en DynamoDB');
 } else if (endpoint) {
   table = new TableClient(endpoint, TABLA, new DefaultAzureCredential());
@@ -138,6 +144,24 @@ export async function anota(
     fecha: ahora.toISOString(),
     dia: ahora.toISOString().slice(0, 10),
   };
+
+  if (pool) {
+    // Si Postgres no responde, el evento se queda en memoria: medir no rompe nada.
+    if (!(await pgListo())) {
+      memoria.push(evento);
+      return;
+    }
+    try {
+      await pool.query(
+        'INSERT INTO context_uso (tipo, ref, detalle, nodos, fecha, dia) VALUES ($1, $2, $3, $4, $5, $6)',
+        [evento.tipo, evento.ref, evento.detalle, evento.nodos, evento.fecha, evento.dia],
+      );
+    } catch (err: any) {
+      console.warn('[uso] Postgres: no se pudo anotar el evento:', err?.message);
+      memoria.push(evento);
+    }
+    return;
+  }
 
   if (dynamo && tablaDynamo) {
     try {
@@ -221,6 +245,26 @@ function suma(c: Conteo, e: Evento): void {
 }
 
 async function todos(): Promise<Evento[]> {
+  if (pool) {
+    if (!(await pgListo())) return [...memoria];
+    try {
+      const r = await pool.query<{
+        tipo: TipoEvento; ref: string | null; detalle: string | null; nodos: number; fecha: Date; dia: string;
+      }>('SELECT tipo, ref, detalle, nodos, fecha, dia FROM context_uso ORDER BY fecha');
+      const filas: Evento[] = r.rows.map((e) => ({
+        tipo: e.tipo,
+        ref: e.ref,
+        detalle: e.detalle,
+        nodos: e.nodos,
+        fecha: new Date(e.fecha).toISOString(),
+        dia: e.dia,
+      }));
+      return [...filas, ...memoria];
+    } catch (err: any) {
+      console.warn('[uso] Postgres: no se pudieron leer los eventos:', err?.message);
+      return [...memoria];
+    }
+  }
   if (dynamo && tablaDynamo) {
     try {
       const filas: Evento[] = [];
@@ -326,6 +370,6 @@ export async function resumenDeUso() {
     porDia: Object.fromEntries(porDia),
     materialesPorTipo,
     topesPorTipo,
-    persistencia: tablaDynamo ? 'dynamodb' : table ? 'azure-table-storage' : 'memoria',
+    persistencia: pool ? 'postgres' : tablaDynamo ? 'dynamodb' : table ? 'azure-table-storage' : 'memoria',
   };
 }
