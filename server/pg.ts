@@ -8,7 +8,8 @@
  *   - context_sesiones: una fila por sesion, con `expira_en` (una hora sin
  *     actividad). El barrido de store.ts borra lo vencido junto con su archivo.
  *   - context_uso: los eventos de conteo de uso.ts. No caducan y no llevan el
- *     sessionId (ver la nota al inicio de uso.ts).
+ *     sessionId (ver la nota al inicio de uso.ts). Desde diciembre de 2026
+ *     llevan `visitante`, un seudonimo que cambia cada mes.
  *
  * Si DATABASE_URL esta definido, Postgres manda sobre DynamoDB y Azure.
  */
@@ -54,6 +55,11 @@ CREATE TABLE IF NOT EXISTS context_uso (
   dia     text        NOT NULL
 );
 CREATE INDEX IF NOT EXISTS context_uso_fecha ON context_uso (fecha);
+
+-- Seudonimo mensual del navegador (ver uso.ts): permite contar personas
+-- unicas y retorno sin saber quien es nadie. Aditivo: las filas viejas quedan
+-- en NULL y se cuentan como antes.
+ALTER TABLE context_uso ADD COLUMN IF NOT EXISTS visitante text;
 `;
 
 let preparado: Promise<boolean> | null = null;

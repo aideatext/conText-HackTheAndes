@@ -117,6 +117,8 @@ const es = {
     )} caracteres de texto`,
     elegir: 'Elegir archivo',
     foto: 'Tomar foto',
+    ejemplo: '¿Sin nada a mano? Prueba con un ejemplo',
+    noEjemplo: 'No pude cargar el ejemplo. Intenta de nuevo.',
     avisoTitulo: 'Antes de subir: quítale los datos sensibles.',
     avisoTexto: (
       <>
@@ -313,6 +315,8 @@ const en: Textos = {
     )} characters of text`,
     elegir: 'Choose file',
     foto: 'Take photo',
+    ejemplo: 'Nothing at hand? Try an example',
+    noEjemplo: "I couldn't load the example. Please try again.",
     avisoTitulo: 'Before uploading: remove sensitive data.',
     avisoTexto: (
       <>

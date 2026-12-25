@@ -18,11 +18,28 @@
  *
  * El `ref` es lo unico que distingue de donde vino alguien, y es una etiqueta
  * que viaja en el enlace de invitacion (?ref=plan-negocio), no un dato suyo.
+ *
+ * El `visitante` (desde diciembre de 2026) existe para contar PERSONAS y no
+ * visitas, y saber si alguien vuelve: sin el, la misma persona recargando diez
+ * veces eran diez "inicios". Como se hace sin romper la promesa:
+ *
+ *   - El navegador inventa un numero al azar (crypto.randomUUID) y lo guarda en
+ *     localStorage. No sale de la IP, ni de la huella del navegador, ni de nada
+ *     de la persona: es una tirada de dados.
+ *   - Ese numero NUNCA se guarda. Se guarda un seudonimo: HMAC-SHA256 del
+ *     numero con una sal secreta (USO_SAL) y el MES. Cambia cada mes, asi que
+ *     no se puede seguir a nadie de un mes a otro, y sin la sal no se puede
+ *     recalcular ni aun teniendo el numero.
+ *   - "Borrar todo" tira el numero del navegador. Lo ya contado queda atado a un
+ *     seudonimo que ya nadie puede reproducir.
+ *
+ * Con eso se puede decir "N personas este mes, M volvieron otro dia", y nada
+ * mas: ni quien, ni que dijo.
  */
 import { TableClient } from '@azure/data-tables';
 import { DefaultAzureCredential } from '@azure/identity';
-import { randomUUID } from 'node:crypto';
-import type { RequestHandler } from 'express';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import type { Request, RequestHandler } from 'express';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { pgListo, pool } from './pg.js';
@@ -60,6 +77,8 @@ export type TipoEvento =
 export interface Evento {
   tipo: TipoEvento;
   ref: string | null;
+  /** Seudonimo mensual del navegador (ver la nota del inicio). Null en lo anterior a dic-2026. */
+  visitante: string | null;
   detalle: string | null;
   /** Ideas nuevas que dejo ese turno, para que el contador de ideas tampoco caduque. */
   nodos: number;
@@ -116,6 +135,34 @@ export const guardiaUso: RequestHandler = (req, res, next) => {
   next();
 };
 
+/**
+ * La sal del seudonimo. Sin USO_SAL se inventa una al arrancar: el conteo de
+ * personas sigue siendo anonimo, pero se parte en cada reinicio (la misma
+ * persona contaria dos veces). Por eso conviene definirla en Render.
+ */
+const sal = process.env.USO_SAL?.trim() || randomBytes(32).toString('hex');
+if (!process.env.USO_SAL?.trim()) {
+  console.log('[uso] sin USO_SAL: el conteo de personas unicas se reinicia con cada arranque');
+}
+
+export const CABECERA_VISITANTE = 'x-visitante';
+const FORMA_VISITANTE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** El seudonimo de un numero de navegador en un mes dado ('2026-12'). */
+export function seudonimo(numero: string, mes: string): string {
+  return createHmac('sha256', `${sal}|${mes}`).update(numero.toLowerCase()).digest('hex').slice(0, 16);
+}
+
+/**
+ * El seudonimo de quien hace la peticion, o null si el navegador no mando un
+ * numero con forma de UUID (rastreadores, versiones viejas de la pagina).
+ */
+export function visitanteDe(req: Request): string | null {
+  const numero = String(req.get(CABECERA_VISITANTE) ?? '').trim();
+  if (!FORMA_VISITANTE.test(numero)) return null;
+  return seudonimo(numero, new Date().toISOString().slice(0, 7));
+}
+
 /** Un `ref` es una etiqueta de campana, no un dato de nadie: se normaliza duro. */
 export function limpiaRef(valor: unknown): string | null {
   if (typeof valor !== 'string') return null;
@@ -133,12 +180,13 @@ export function limpiaRef(valor: unknown): string | null {
  */
 export async function anota(
   tipo: TipoEvento,
-  opts: { ref?: string | null; detalle?: string | null; nodos?: number } = {},
+  opts: { ref?: string | null; detalle?: string | null; nodos?: number; visitante?: string | null } = {},
 ): Promise<void> {
   const ahora = new Date();
   const evento: Evento = {
     tipo,
     ref: opts.ref ?? null,
+    visitante: opts.visitante ?? null,
     detalle: opts.detalle ?? null,
     nodos: opts.nodos ?? 0,
     fecha: ahora.toISOString(),
@@ -153,8 +201,8 @@ export async function anota(
     }
     try {
       await pool.query(
-        'INSERT INTO context_uso (tipo, ref, detalle, nodos, fecha, dia) VALUES ($1, $2, $3, $4, $5, $6)',
-        [evento.tipo, evento.ref, evento.detalle, evento.nodos, evento.fecha, evento.dia],
+        'INSERT INTO context_uso (tipo, ref, detalle, nodos, fecha, dia, visitante) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [evento.tipo, evento.ref, evento.detalle, evento.nodos, evento.fecha, evento.dia, evento.visitante],
       );
     } catch (err: any) {
       console.warn('[uso] Postgres: no se pudo anotar el evento:', err?.message);
@@ -212,6 +260,8 @@ interface Conteo {
   png: number;
   pdf: number;
   retomas: number;
+  /** Seudonimos distintos que hicieron algo. Solo cuenta eventos con visitante. */
+  personas: number;
 }
 
 const vacio = (): Conteo => ({
@@ -226,6 +276,7 @@ const vacio = (): Conteo => ({
   png: 0,
   pdf: 0,
   retomas: 0,
+  personas: 0,
 });
 
 function suma(c: Conteo, e: Evento): void {
@@ -250,10 +301,12 @@ async function todos(): Promise<Evento[]> {
     try {
       const r = await pool.query<{
         tipo: TipoEvento; ref: string | null; detalle: string | null; nodos: number; fecha: Date; dia: string;
-      }>('SELECT tipo, ref, detalle, nodos, fecha, dia FROM context_uso ORDER BY fecha');
+        visitante: string | null;
+      }>('SELECT tipo, ref, detalle, nodos, fecha, dia, visitante FROM context_uso ORDER BY fecha');
       const filas: Evento[] = r.rows.map((e) => ({
         tipo: e.tipo,
         ref: e.ref,
+        visitante: e.visitante,
         detalle: e.detalle,
         nodos: e.nodos,
         fecha: new Date(e.fecha).toISOString(),
@@ -279,7 +332,7 @@ async function todos(): Promise<Evento[]> {
           }),
         );
         for (const e of (r.Items ?? []) as Evento[]) {
-          filas.push({ tipo: e.tipo, ref: e.ref ?? null, detalle: e.detalle ?? null,
+          filas.push({ tipo: e.tipo, ref: e.ref ?? null, visitante: e.visitante ?? null, detalle: e.detalle ?? null,
                        nodos: e.nodos ?? 0, fecha: e.fecha, dia: e.dia });
         }
         inicio = r.LastEvaluatedKey;
@@ -300,6 +353,7 @@ async function todos(): Promise<Evento[]> {
       filas.push({
         tipo: e.tipo,
         ref: e.ref ?? null,
+        visitante: e.visitante ?? null,
         detalle: e.detalle ?? null,
         nodos: e.nodos ?? 0,
         fecha: e.fecha,
@@ -344,15 +398,30 @@ export async function resumenDeUso() {
   const materialesPorTipo: Record<string, number> = {};
   const topesPorTipo: Record<string, number> = {};
 
+  // Personas unicas por grupo. Un seudonimo cambia cada mes, asi que el total
+  // historico es la suma de personas-mes, no de personas.
+  const personasDe = new Map<Conteo, Set<string>>();
+  const anotaPersona = (c: Conteo, v: string | null) => {
+    if (!v) return;
+    if (!personasDe.has(c)) personasDe.set(c, new Set());
+    personasDe.get(c)!.add(v);
+  };
+
+  /** Por mes y por seudonimo: lo que hizo esa persona ese mes. */
+  const porMesPersona = new Map<string, Map<string, { dias: Set<string>; conversa: boolean; turnos: number; material: boolean; materialPropio: boolean; xml: boolean }>>();
+
   for (const e of eventos) {
     suma(total, e);
+    anotaPersona(total, e.visitante);
 
     const ref = e.ref ?? 'sin-ref';
     if (!porRef.has(ref)) porRef.set(ref, vacio());
     suma(porRef.get(ref)!, e);
+    anotaPersona(porRef.get(ref)!, e.visitante);
 
     if (!porDia.has(e.dia)) porDia.set(e.dia, vacio());
     suma(porDia.get(e.dia)!, e);
+    anotaPersona(porDia.get(e.dia)!, e.visitante);
 
     if (e.tipo === 'material' && e.detalle) {
       materialesPorTipo[e.detalle] = (materialesPorTipo[e.detalle] ?? 0) + 1;
@@ -360,7 +429,52 @@ export async function resumenDeUso() {
     if (e.tipo === 'tope' && e.detalle) {
       topesPorTipo[e.detalle] = (topesPorTipo[e.detalle] ?? 0) + 1;
     }
+
+    if (e.visitante) {
+      const mes = e.dia.slice(0, 7);
+      if (!porMesPersona.has(mes)) porMesPersona.set(mes, new Map());
+      const delMes = porMesPersona.get(mes)!;
+      if (!delMes.has(e.visitante)) {
+        delMes.set(e.visitante, { dias: new Set(), conversa: false, turnos: 0, material: false, materialPropio: false, xml: false });
+      }
+      const p = delMes.get(e.visitante)!;
+      p.dias.add(e.dia);
+      if (e.tipo === 'conversa') p.conversa = true;
+      if (e.tipo === 'turno') p.turnos++;
+      if (e.tipo === 'material') {
+        p.material = true;
+        if (e.detalle !== 'ejemplo') p.materialPropio = true;
+      }
+      if (e.tipo === 'descarga' && e.detalle === 'xml') p.xml = true;
+    }
   }
+
+  for (const [c, set] of personasDe) c.personas = set.size;
+
+  /**
+   * Las cifras de traccion, por mes. "Sesion completa" = subio material propio
+   * (no el ejemplo) y conversaron al menos 3 turnos ese mes. "Volvieron" = la
+   * misma persona aparecio en 2 o mas dias distintos del mes.
+   */
+  const personasPorMes = Object.fromEntries(
+    [...porMesPersona].map(([mes, gente]) => {
+      const lista = [...gente.values()];
+      const cuenta = (f: (p: (typeof lista)[number]) => boolean) => lista.filter(f).length;
+      return [
+        mes,
+        {
+          personas: lista.length,
+          conversaron: cuenta((p) => p.conversa),
+          conTresTurnos: cuenta((p) => p.turnos >= 3),
+          conMaterial: cuenta((p) => p.material),
+          conMaterialPropio: cuenta((p) => p.materialPropio),
+          sesionCompleta: cuenta((p) => p.materialPropio && p.turnos >= 3),
+          volvieron: cuenta((p) => p.dias.size >= 2),
+          descargaronXml: cuenta((p) => p.xml),
+        },
+      ];
+    }),
+  );
 
   return {
     desde: eventos[0]?.fecha ?? null,
@@ -368,6 +482,7 @@ export async function resumenDeUso() {
     total,
     porRef: Object.fromEntries(porRef),
     porDia: Object.fromEntries(porDia),
+    personasPorMes,
     materialesPorTipo,
     topesPorTipo,
     persistencia: pool ? 'postgres' : tablaDynamo ? 'dynamodb' : table ? 'azure-table-storage' : 'memoria',

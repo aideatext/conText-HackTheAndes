@@ -45,6 +45,7 @@ El puerto no se configura: Render pasa su `PORT` y el servidor lo lee.
 | `ANTHROPIC_API_KEY` | Clave de la Console, en el workspace `context-demo` |
 | `CLAUDE_MODEL` | `claude-opus-5` |
 | `NODE_ENV` | `production` |
+| `USO_SAL` | Sal secreta del seudónimo mensual que cuenta **personas únicas** (ver §7). `openssl rand -hex 32`. Sin ella el conteo se reinicia con cada arranque |
 | `USO_TOKEN` | Abre el panel privado **https://context.aideatext.ai/uso** (uso por día y por campaña) y `/api/uso`. Sin él, los dos dan 404 |
 
 Ninguna `AZURE_*` y ninguna `ANTHROPIC_ENTRA_AUDIENCE`.

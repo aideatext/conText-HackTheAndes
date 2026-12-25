@@ -1,11 +1,26 @@
 // Panel privado de uso: pide /api/uso con el token y pinta la tabla por día.
 const COLS = [
-  ['inicios', 'Visitas'], ['conversaron', 'Conversaron'], ['turnos', 'Turnos'], ['nodos', 'Ideas'],
+  ['personas', 'Personas'], ['inicios', 'Visitas'], ['conversaron', 'Conversaron'], ['turnos', 'Turnos'], ['nodos', 'Ideas'],
   ['materiales', 'Materiales'], ['xml', 'XML'], ['png', 'PNG'], ['pdf', 'PDF'],
   ['retomas', 'Retomas'], ['borrados', 'Borrados'], ['topes', 'Topes'],
 ];
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// Por mes: personas unicas (seudonimo mensual, ver server/uso.ts) y lo que hicieron.
+const COLS_MES = [
+  ['personas', 'Personas'], ['conversaron', 'Conversaron'], ['conTresTurnos', '3+ turnos'],
+  ['conMaterialPropio', 'Material propio'], ['conMaterial', 'Material (con ejemplo)'],
+  ['sesionCompleta', 'Sesión completa'], ['volvieron', 'Volvieron otro día'], ['descargaronXml', 'Descargaron XML'],
+];
+
+function tablaMes(el, porMes) {
+  const filas = Object.entries(porMes || {}).sort((a, b) => b[0].localeCompare(a[0]));
+  const cab = `<thead><tr><th>Mes</th>${COLS_MES.map(([, t]) => `<th>${t}</th>`).join('')}</tr></thead>`;
+  const cuerpo = filas.map(([k, c]) =>
+    `<tr><td>${esc(k)}</td>${COLS_MES.map(([n]) => `<td>${c[n] ?? 0}</td>`).join('')}</tr>`).join('');
+  el.innerHTML = cab + `<tbody>${cuerpo || `<tr><td colspan="${COLS_MES.length + 1}">Sin datos todavía (se cuenta desde dic-2026)</td></tr>`}</tbody>`;
+}
 
 function tabla(el, primera, filas) {
   const cab = `<thead><tr><th>${primera}</th>${COLS.map(([, t]) => `<th>${t}</th>`).join('')}</tr></thead>`;
@@ -29,6 +44,7 @@ async function cargar(token) {
   $('totales').innerHTML = [['XML descargados', t.xml], ['PDF descargados', t.pdf], ['PNG descargados', t.png],
     ['Retomas', t.retomas], ['Conversaron', t.conversaron], ['Turnos', t.turnos], ['Ideas', t.nodos]]
     .map(([n, v]) => `<div class="tarjeta"><b>${v ?? 0}</b><span>${n}</span></div>`).join('');
+  tablaMes($('meses'), d.personasPorMes);
   tabla($('dias'), 'Día', Object.entries(d.porDia).sort((a, b) => b[0].localeCompare(a[0])));
   tabla($('refs'), 'Campaña', Object.entries(d.porRef).sort((a, b) => (b[1].inicios ?? 0) - (a[1].inicios ?? 0)));
   $('resultado').hidden = false;

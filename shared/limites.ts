@@ -34,3 +34,17 @@ export function invitaAEscribir(motivo: string, idioma: Idioma = 'es'): string {
     ? `${motivo} conText is an open trial. If you need to work with something bigger, write to us at ${CONTACTO}.`
     : `${motivo} conText es una prueba abierta. Si necesitas trabajar con algo mas grande, escribenos a ${CONTACTO}.`;
 }
+
+/**
+ * El material de ejemplo de la portada (public/recursos/). Quien no tiene nada
+ * a mano prueba con esto en un clic. El servidor lo reconoce por el nombre y lo
+ * cuenta como 'ejemplo', aparte del material propio: si no, inflaria las cifras.
+ */
+export const ARCHIVOS_EJEMPLO: Record<Idioma, string> = {
+  es: 'conText-ejemplo-pan-duro.txt',
+  en: 'conText-example-stale-bread.txt',
+};
+
+export function esEjemplo(nombre: string): boolean {
+  return (Object.values(ARCHIVOS_EJEMPLO) as string[]).includes(nombre);
+}

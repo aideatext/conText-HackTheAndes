@@ -2,7 +2,8 @@ import { useRef, useState } from 'react';
 import { Camera, ExternalLink, EyeOff, FileText, Loader2, Upload } from 'lucide-react';
 import MaterialPreview from './MaterialPreview';
 import Plegable from './Plegable';
-import { useT } from '../i18n';
+import { useIdioma, useT } from '../i18n';
+import { ARCHIVOS_EJEMPLO } from '../../shared/limites';
 
 export default function MaterialPanel({
   summary,
@@ -32,19 +33,38 @@ export default function MaterialPanel({
   const [dragging, setDragging] = useState(false);
   const sinMaterial = !materialName;
   const t = useT().material;
+  const idioma = useIdioma();
+  const [errorEjemplo, setErrorEjemplo] = useState<string | null>(null);
 
   function handle(file: File | undefined | null) {
     if (!file) return;
     onPick(file);
   }
 
+  /**
+   * El primer paso era el cuello de botella: casi nadie traia material. El
+   * ejemplo entra por el mismo camino que un .txt subido, y el servidor lo
+   * reconoce por el nombre y lo cuenta aparte del material propio.
+   */
+  async function usarEjemplo() {
+    setErrorEjemplo(null);
+    const nombre = ARCHIVOS_EJEMPLO[idioma];
+    try {
+      const res = await fetch(`/recursos/${nombre}`);
+      if (!res.ok) throw new Error(String(res.status));
+      onPick(new File([await res.blob()], nombre, { type: 'text/plain' }));
+    } catch {
+      setErrorEjemplo(t.noEjemplo);
+    }
+  }
+
   return (
     <section className="flex h-full min-h-0 flex-col gap-3">
       <h2 className="titular text-base text-tinta">{t.titulo}</h2>
 
-      {error && (
+      {(error || errorEjemplo) && (
         <p className="rounded-chico bg-red-50 px-3 py-2 text-sm text-red-700 ring-1 ring-red-200">
-          {error}
+          {error ?? errorEjemplo}
         </p>
       )}
 
@@ -146,6 +166,14 @@ export default function MaterialPanel({
                     <Camera className="h-3.5 w-3.5" /> {t.foto}
                   </button>
                 </div>
+                {sinMaterial && (
+                  <button
+                    onClick={() => void usarEjemplo()}
+                    className="mt-3 text-xs font-medium text-azul hover:underline"
+                  >
+                    {t.ejemplo}
+                  </button>
+                )}
               </>
             )}
             <input

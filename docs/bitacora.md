@@ -283,3 +283,15 @@ https://github.com/aideatext/AIdeaText-CODI-MIPEY (`docs/BITACORA.md`).
 - Lo donado **no** compra sesiones de conText: subvenciona el uso de AIdeaText (v61), que ya integra conText. El reparto público está en https://codi.aideatext.ai/becas.
 - `USO_TOKEN` quedó configurado en Render (abre `/api/uso`).
 - Render: `APOYO_PAGINA_URL=https://codi.aideatext.ai/becas` configurado (verificado en `/api/apoyo` a las 20:45 UTC); la ventana muestra «Ver cómo se reparte».
+
+## 2026-12-25 · Personas únicas, material de ejemplo y Neon que por fin duerme
+
+- **Personas, no visitas:** seudónimo mensual por navegador (`HMAC(USO_SAL|mes, número al azar)`),
+  columna `context_uso.visitante`, tabla «Personas por mes» en `/uso` con sesión completa y retorno.
+  El número del navegador nunca se guarda y «Borrar todo» lo tira. Detalle en
+  `docs/despliegue-render.md` §7.
+- **«Prueba con un ejemplo»:** un texto corto sobre por qué el pan se pone duro (ES y EN), contado
+  como `ejemplo` y no como material propio. Motivo: 2 materiales en 74 cargas.
+- **Neon:** el barrido de cada 5 minutos impedía que la base se suspendiera (80 % del mes gratuito
+  en 13 días). Ahora sólo consulta cuando hay una sesión por vencer.
+- Falta en Render: definir `USO_SAL`.
