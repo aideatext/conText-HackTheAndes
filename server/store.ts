@@ -46,6 +46,29 @@ const PARTITION = 'session';
 
 const memory = new Map<string, Session>();
 
+/**
+ * Cuándo vence la sesión más próxima que hay en Postgres, para no despertar a
+ * Neon por nada.
+ *
+ * Neon suspende el cómputo tras 5 minutos sin consultas, y el plan gratuito se
+ * mide en horas de cómputo activo. El barrido corría cada 5 minutos y consultaba
+ * Postgres siempre, y el despertador de GitHub mantiene a Render encendido: la
+ * base no se suspendía nunca (311 horas activas en 13 días, el 80 % del mes
+ * gratuito, en diciembre de 2026).
+ *
+ * - `undefined`: no se sabe (recién arrancado): el barrido consulta.
+ * - `null`: no queda ninguna sesión en Postgres: el barrido no consulta.
+ * - un número: el barrido no consulta hasta esa hora.
+ *
+ * Cada escritura lo adelanta si hace falta; cada barrido lo recalcula.
+ */
+let proximoVencePg: number | null | undefined;
+
+function anotaVencimientoPg(expira: number): void {
+  if (proximoVencePg === undefined) return; // aún no se sabe: el barrido consultará igual
+  proximoVencePg = proximoVencePg === null ? expira : Math.min(proximoVencePg, expira);
+}
+
 let table: TableClient | null = null;
 let tableReady: Promise<void> | null = null;
 
@@ -173,6 +196,7 @@ export async function persist(session: Session): Promise<void> {
           new Date(Date.now() + VIDA_MS).toISOString(),
         ],
       );
+      anotaVencimientoPg(Date.now() + VIDA_MS);
     } catch (err: any) {
       console.warn('[store] Postgres: fallo al persistir la sesion:', err?.message);
     }
@@ -288,7 +312,9 @@ export async function sweepExpired(): Promise<number> {
     }
   }
 
-  if (pool && (await pgListo())) {
+  // Sin nada por vencer, no se toca Postgres: asi Neon puede suspenderse.
+  const toca = proximoVencePg === undefined || (proximoVencePg !== null && Date.now() >= proximoVencePg);
+  if (pool && toca && (await pgListo())) {
     try {
       // Una por una y por deleteSession: cada sesion puede tener un archivo
       // que borrar, y esa es la promesa de la pantalla.
@@ -299,6 +325,11 @@ export async function sweepExpired(): Promise<number> {
         await deleteSession(session_id);
         borradas++;
       }
+      const prox = await pool.query<{ prox: Date | null }>(
+        'SELECT min(expira_en) AS prox FROM context_sesiones',
+      );
+      const v = prox.rows[0]?.prox;
+      proximoVencePg = v ? new Date(v).getTime() : null;
     } catch (err: any) {
       console.warn('[store] Postgres: fallo la limpieza de sesiones viejas:', err?.message);
     }

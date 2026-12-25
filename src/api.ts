@@ -2,12 +2,18 @@ import type { ChatMessage, Graph, GraphDelta, Metrics, SessionSnapshot } from '.
 import { CABECERA_IDIOMA } from '../shared/idioma';
 import { idiomaActual, textos } from './i18n';
 import { reducirFoto } from './imagen';
+import { olvidarVisitante, visitante } from './visitante';
 
 const SESSION_KEY = 'context.sessionId';
 
-/** El idioma de la interfaz viaja en cada peticion: el servidor contesta los errores en el. */
+/**
+ * El idioma de la interfaz viaja en cada peticion: el servidor contesta los
+ * errores en el. Con el va el numero al azar del navegador (ver visitante.ts),
+ * que el servidor convierte en un seudonimo mensual para contar personas.
+ */
 function conIdioma(extra: Record<string, string> = {}): Record<string, string> {
-  return { ...extra, [CABECERA_IDIOMA]: idiomaActual() };
+  const v = visitante();
+  return { ...extra, [CABECERA_IDIOMA]: idiomaActual(), ...(v ? { 'X-Visitante': v } : {}) };
 }
 
 /**
@@ -99,8 +105,11 @@ export interface SesionExportada {
 
 /** Borra del servidor la conversacion, el grafo y el archivo. */
 export async function borrarSesion(sessionId: string): Promise<void> {
-  await fetch(`/api/session/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+  await fetch(`/api/session/${encodeURIComponent(sessionId)}`, { method: 'DELETE', headers: conIdioma() });
   localStorage.removeItem(SESSION_KEY);
+  // Borrar todo tambien tira el numero del navegador: lo ya contado queda atado
+  // a un seudonimo que nadie puede volver a calcular.
+  olvidarVisitante();
 }
 
 /** Retoma una sesion a partir del JSON guardado. */
@@ -246,7 +255,7 @@ export async function sendTurn(sessionId: string, text: string, h: TurnHandlers)
 export function contarDescarga(tipo: 'xml' | 'png' | 'pdf', sessionId?: string) {
   void fetch('/api/descarga', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: conIdioma({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ tipo, sessionId }),
     keepalive: true,
   }).catch(() => {});

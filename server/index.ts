@@ -14,11 +14,11 @@ import {
   toContentBlocks,
   UnsupportedMaterial,
 } from './material.js';
-import { invitaAEscribir, MAX_TURNOS } from '../shared/limites.js';
+import { esEjemplo, invitaAEscribir, MAX_TURNOS } from '../shared/limites.js';
 import { idiomaDe, MENSAJES } from './mensajes.js';
 import { idiomaTarjeta, paginasPorIdioma } from './meta.js';
 import { readFileSync } from 'node:fs';
-import { anota, guardiaUso, limpiaRef, resumenDeUso, totalesPublicos } from './uso.js';
+import { anota, guardiaUso, limpiaRef, resumenDeUso, totalesPublicos, visitanteDe } from './uso.js';
 import { loadMaterial, saveMaterial } from './blob.js';
 import { rutasApoyo } from './apoyo.js';
 import { synthesize, voiceEnabled, VoiceUnavailable } from './voice.js';
@@ -170,7 +170,7 @@ async function start() {
   app.post('/api/session', (req, res) => {
     // El ?ref del enlace de invitacion: dice de que campana vino alguien, no quien es.
     const session = newSession(limpiaRef(req.body?.ref));
-    void anota('inicio', { ref: session.ref });
+    void anota('inicio', { ref: session.ref, visitante: visitanteDe(req) });
     res.json(snapshot(session));
   });
 
@@ -185,13 +185,13 @@ async function start() {
     const tipo = String(req.body?.tipo ?? '');
     if (!['xml', 'png', 'pdf'].includes(tipo)) return res.status(400).json({ error: 'tipo' });
     const session = req.body?.sessionId ? await getSession(String(req.body.sessionId)) : null;
-    void anota('descarga', { ref: session?.ref ?? null, detalle: tipo });
+    void anota('descarga', { ref: session?.ref ?? null, detalle: tipo, visitante: visitanteDe(req) });
     res.status(204).end();
   });
 
   app.delete('/api/session/:id', async (req, res) => {
     const session = await getSession(req.params.id);
-    void anota('borrado', { ref: session?.ref ?? null });
+    void anota('borrado', { ref: session?.ref ?? null, visitante: visitanteDe(req) });
     await deleteSession(req.params.id);
     res.status(204).end();
   });
@@ -208,7 +208,7 @@ async function start() {
     }
 
     const session = newSession();
-    void anota('retoma');
+    void anota('retoma', { visitante: visitanteDe(req) });
     session.messages = parsed.data.messages.slice(-60);
     session.summary = parsed.data.summary;
     session.materialName = parsed.data.materialName;
@@ -302,7 +302,12 @@ async function start() {
         session.materialMime = guardado.mime;
 
         await persist(session);
-        void anota('material', { ref: session.ref, detalle: tipoDeMaterial(file.mimetype) });
+        void anota('material', {
+          ref: session.ref,
+          // El ejemplo de la portada no es material propio: se cuenta aparte.
+          detalle: esEjemplo(file.originalname) ? 'ejemplo' : tipoDeMaterial(file.mimetype),
+          visitante: visitanteDe(req),
+        });
 
         res.json({
           summary,
@@ -314,7 +319,7 @@ async function start() {
         });
       } catch (err) {
         if (err instanceof UnsupportedMaterial) {
-          if (err.tope) void anota('tope', { ref: session.ref, detalle: err.tope });
+          if (err.tope) void anota('tope', { ref: session.ref, detalle: err.tope, visitante: visitanteDe(req) });
           return res.status(415).json({ error: err.message });
         }
         console.error('[material]', err);
@@ -340,7 +345,7 @@ async function start() {
     // Se responde antes de abrir el SSE: asi el error llega como JSON y el
     // cliente lo muestra tal cual, sin tener que inventar un evento de error.
     if (session.turns >= MAX_TURNOS) {
-      void anota('tope', { ref: session.ref, detalle: 'turnos' });
+      void anota('tope', { ref: session.ref, detalle: 'turnos', visitante: visitanteDe(req) });
       return res.status(403).json({
         error: invitaAEscribir(m.topeTurnos, idioma),
       });
@@ -393,7 +398,7 @@ async function start() {
     session.messages.push({ role: 'assistant', content: tutorText });
     // Se mide antes de incrementar: turns===0 es el primer turno de esta sesion,
     // y eso -no la carga de la pagina- es alguien usando conText de verdad.
-    if (session.turns === 0) void anota('conversa', { ref: session.ref });
+    if (session.turns === 0) void anota('conversa', { ref: session.ref, visitante: visitanteDe(req) });
     session.turns += 1;
 
     // Paso 2: extraer el grafo de este turno. Si falla, la conversacion sigue igual.
@@ -408,7 +413,7 @@ async function start() {
     mergeDelta(session.graph, delta);
 
     await persist(session);
-    void anota('turno', { ref: session.ref, nodos: delta.nodes.length });
+    void anota('turno', { ref: session.ref, nodos: delta.nodes.length, visitante: visitanteDe(req) });
 
     send('graph_delta', delta);
     send('metrics', computeMetrics(session.graph, session.turns));
